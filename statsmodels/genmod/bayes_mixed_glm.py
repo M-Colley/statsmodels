@@ -508,6 +508,33 @@ class _BayesMixedGLM(base.Model):
         """
         return self.fit_map(method, minim_opts)
 
+    def _scale_exog(self):
+        """
+        Scale the fixed effects design matrix for `scale_fe`.
+
+        Returns
+        -------
+        exog : ndarray
+            The design matrix with the non-constant columns scaled to unit
+            variance. The non-constant columns are also centered if the
+            design matrix has a constant column, which absorbs the shift.
+        tmat : ndarray
+            The matrix that maps the fixed effects parameters of `exog` to
+            the fixed effects parameters of the original design matrix.
+        """
+        mn = self.exog.mean(0)
+        sc = self.exog.std(0)
+        ixs = np.flatnonzero(sc > 1e-8)
+        const = np.flatnonzero((sc <= 1e-8) & (np.abs(mn) > 1e-8))
+        exog = self.exog.copy()
+        tmat = np.eye(self.k_fep)
+        if len(const) > 0:
+            exog[:, ixs] -= mn[ixs]
+            tmat[const[0], ixs] = -mn[ixs] / (sc[ixs] * mn[const[0]])
+        exog[:, ixs] /= sc[ixs]
+        tmat[ixs, ixs] = 1 / sc[ixs]
+        return exog, tmat
+
     def fit_map(self, method="BFGS", minim_opts=None, scale_fe=False, rng=None):
         """
         Construct the Laplace approximation to the posterior distribution.
@@ -519,10 +546,12 @@ class _BayesMixedGLM(base.Model):
         minim_opts : dict, optional
             Options passed to scipy.minimize.
         scale_fe : bool, optional
-            If True, the columns of the fixed effects design matrix
-            are centered and scaled to unit variance before fitting
-            the model.  The results are back-transformed so that the
-            results are presented on the original scale.
+            If True, the non-constant columns of the fixed effects design
+            matrix are scaled to unit variance before fitting the model,
+            and centered if the design matrix has a constant column. The
+            prior of the fixed effects applies to the scaled parameters.
+            The results are back-transformed so that the results are
+            presented on the original scale.
         rng : int, array_like of int, numpy.random.Generator, or numpy.random.RandomState, optional
             If `rng` is None, a new ``Generator`` is created using fresh
             entropy from the operating system. If `rng` is an int or array
@@ -536,13 +565,8 @@ class _BayesMixedGLM(base.Model):
         """
 
         if scale_fe:
-            mn = self.exog.mean(0)
-            sc = self.exog.std(0)
             exog_save = self.exog
-            self.exog = self.exog.copy()
-            ixs = np.flatnonzero(sc > 1e-8)
-            self.exog[:, ixs] -= mn[ixs]
-            self.exog[:, ixs] /= sc[ixs]
+            self.exog, tmat = self._scale_exog()
 
         def fun(params):
             return -self.logposterior(params)
@@ -569,8 +593,10 @@ class _BayesMixedGLM(base.Model):
 
         if scale_fe:
             self.exog = exog_save
-            params[ixs] /= sc[ixs]
-            cov[ixs, :][:, ixs] /= np.outer(sc[ixs], sc[ixs])
+            k = self.k_fep
+            params[:k] = tmat @ params[:k]
+            cov[:k, :] = tmat @ cov[:k, :]
+            cov[:, :k] = cov[:, :k] @ tmat.T
 
         return BayesMixedGLMResults(self, params, cov, optim_retvals=r)
 
@@ -804,10 +830,12 @@ class _VariationalBayesMixedGLM:
         minim_opts : dict, optional
             Options passed to scipy.minimize
         scale_fe : bool, optional
-            If true, the columns of the fixed effects design matrix
-            are centered and scaled to unit variance before fitting
-            the model.  The results are back-transformed so that the
-            results are presented on the original scale.
+            If True, the non-constant columns of the fixed effects design
+            matrix are scaled to unit variance before fitting the model,
+            and centered if the design matrix has a constant column. The
+            prior of the fixed effects applies to the scaled parameters.
+            The results are back-transformed so that the results are
+            presented on the original scale.
         verbose : bool, optional
             If True, print the gradient norm to the screen each time
             it is calculated.
@@ -840,13 +868,8 @@ class _VariationalBayesMixedGLM:
         self.verbose = verbose
 
         if scale_fe:
-            mn = self.exog.mean(0)
-            sc = self.exog.std(0)
             exog_save = self.exog
-            self.exog = self.exog.copy()
-            ixs = np.flatnonzero(sc > 1e-8)
-            self.exog[:, ixs] -= mn[ixs]
-            self.exog[:, ixs] /= sc[ixs]
+            self.exog, tmat = self._scale_exog()
 
         n = self.k_fep + self.k_vcp + self.k_vc
         ml = self.k_fep + self.k_vcp + self.k_vc
@@ -902,8 +925,11 @@ class _VariationalBayesMixedGLM:
 
         if scale_fe:
             self.exog = exog_save
-            params[ixs] /= sc[ixs]
-            va[ixs] /= sc[ixs] ** 2
+            k = self.k_fep
+            params[:k] = tmat @ params[:k]
+            # The components of the mean field approximation are independent,
+            # so the variances are the diagonal of tmat @ diag(va) @ tmat.T.
+            va[:k] = tmat**2 @ va[:k]
 
         return BayesMixedGLMResults(self, params, va, mm)
 
