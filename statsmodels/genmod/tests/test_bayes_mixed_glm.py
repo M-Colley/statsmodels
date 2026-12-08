@@ -4,6 +4,7 @@ from numpy.testing import assert_allclose, assert_equal
 import pandas as pd
 import pytest
 from scipy import sparse
+from scipy.linalg import block_diag
 from scipy.optimize import approx_fprime
 from scipy.special import expit
 
@@ -704,6 +705,59 @@ def test_scale_map():
         rslts.append(rslt)
 
     assert_allclose(rslts[0].params, rslts[1].params, rtol=1e-4)
+
+
+@pytest.mark.parametrize("const", [None, 1.0, 2.0])
+def test_scale_fe_back_transform(const):
+    # With scale_fe=True the model is fit with the scaled design matrix.
+    # The back-transformed results must therefore give the linear predictor
+    # and the other parameters of a fit of the scaled design matrix.
+    rs = np.random.RandomState(3891)
+    n_groups, n_per = 20, 20
+    n = n_groups * n_per
+    groups = np.repeat(np.arange(n_groups), n_per)
+    x = rs.normal(loc=[5, -3], scale=[10, 2], size=(n, 2))
+    lpr = x @ np.r_[0.05, -0.2] - 1 + rs.normal(size=n_groups)[groups]
+    y = (rs.uniform(size=n) < expit(lpr)).astype(float)
+    exog_vc = sparse.csr_array((np.ones(n), (np.arange(n), groups)))
+    ident = np.zeros(n_groups, dtype=int)
+
+    mn, sd = x.mean(0), x.std(0)
+    if const is None:
+        # No column can absorb a shift, so the columns are only scaled.
+        exog, exog_sc = x, x / sd
+    else:
+        exog = np.column_stack((np.full(n, const), x))
+        exog_sc = np.column_stack((np.full(n, const), (x - mn) / sd))
+    k = exog.shape[1]
+    model = BinomialBayesMixedGLM(y, exog, exog_vc, ident)
+    model_sc = BinomialBayesMixedGLM(y, exog_sc, exog_vc, ident)
+
+    # The Laplace approximation is normal, so the linear predictor and the
+    # other parameters have the same joint distribution in both fits.
+    rslt = model.fit_map(scale_fe=True, rng=0)
+    rslt_sc = model_sc.fit_map(rng=0)
+    lin = block_diag(exog, np.eye(len(rslt.params) - k))
+    lin_sc = block_diag(exog_sc, np.eye(len(rslt.params) - k))
+    assert_allclose(lin @ rslt.params, lin_sc @ rslt_sc.params, rtol=1e-6, atol=1e-8)
+    assert_allclose(
+        lin @ rslt.cov_params() @ lin.T,
+        lin_sc @ rslt_sc.cov_params() @ lin_sc.T,
+        rtol=1e-6,
+        atol=1e-8,
+    )
+
+    # The components of the mean field approximation are independent. The
+    # slopes are scaled, and a constant column absorbs the shift.
+    rslt = model.fit_vb(scale_fe=True, rng=0)
+    rslt_sc = model_sc.fit_vb(rng=0)
+    assert_allclose(lin @ rslt.params, lin_sc @ rslt_sc.params, rtol=1e-6, atol=1e-8)
+    assert_allclose(rslt.fe_sd[k - 2 :], rslt_sc.fe_sd[k - 2 :] / sd, rtol=1e-6)
+    if const is not None:
+        sd0 = np.sqrt(
+            rslt_sc.fe_sd[0] ** 2 + np.sum((rslt_sc.fe_sd[1:] * mn / (sd * const)) ** 2)
+        )
+        assert_allclose(rslt.fe_sd[0], sd0, rtol=1e-6)
 
 
 def test_doc_examples():
